@@ -1,10 +1,8 @@
 import math
 import torch
-import numpy as np
 import torch.nn as nn
-import torch.nn.functional as F
 
-from models.snail_resnet import *
+from models.snail_resnet import AttentionBlock, ResNet1D, ResidualBlock1D, TCBlock
 
 class SnailFewShot(nn.Module):
     def __init__(self, shots, queries, use_cuda=True):
@@ -35,10 +33,7 @@ class SnailFewShot(nn.Module):
             shots = self.shots
         batch_size = int(labels.size()[0] / (shots + 1))
         last_idxs = [(i + 1) * (shots + 1) - 1 for i in range(batch_size)]
-        if self.use_cuda:
-            labels[last_idxs] = torch.Tensor(np.zeros((batch_size, labels.size()[1]))).cuda()
-        else:
-            labels[last_idxs] = torch.Tensor(np.zeros((batch_size, labels.size()[1])))
+        labels[last_idxs] = 0
         x = torch.cat((x, labels), 1)
         x = x.view((batch_size, shots + 1, -1))
         x = self.attention1(x)

@@ -1,6 +1,15 @@
 # A Task-Oriented Few-Shot Spectroscopy Benchmark: Empirical Evaluation of Meta-Learning Approaches
 A unified, task-oriented benchmark for few-shot regression in NIR/MIR spectroscopy, providing standardized preprocessing, task definitions, and reference implementations for transfer learning and meta-learning methods.
 
+## Installation
+
+From the repository root, activate a Python environment and install the
+dependencies for data preparation and training.
+
+```bash
+python -m pip install numpy pandas scipy requests tqdm openpyxl torch scikit-learn tensorboard matplotlib
+```
+
 ## Dataset Generation
 
 To generate the complete benchmark dataset, follow these steps in order:
@@ -87,7 +96,8 @@ This script:
 
 ### 3. Generate partitions
 
-Finally, generate the train/validation partitions for all datasets:
+Finally, generate the benchmark task splits and each task's support and query
+partitions.
 
 ```bash
 python generate_partitions.py
@@ -117,7 +127,8 @@ Available datasets: `diesel`, `corn`, `melamine`, `eggs`, `soil_nir`, `soil_mir`
 
 ## Training Models
 
-This benchmark includes implementations of several few-shot learning methods. All models support the following datasets:
+This benchmark includes seven reference methods. They accept the following
+dataset names or a path to a generated benchmark directory.
 
 | Dataset Name | Path | Description |
 |--------------|------|-------------|
@@ -126,6 +137,21 @@ This benchmark includes implementations of several few-shot learning methods. Al
 | `Mango_yr` | data/MangoDataset_by_year-region | Mango dataset split by year-region |
 | `Soil_MIR` | data/SoilDataset_MIR | Soil MIR spectroscopy |
 | `Soil_NIR` | data/SoilDataset_NIR | Soil NIR spectroscopy |
+
+### Evaluation protocol
+
+The full-query protocol adapts or conditions on a fixed support subset and
+computes test metrics on the entire query partition of each test task. Each
+task contributes equally to the reported mean. Target values are standardized
+using the task's support partition.
+
+All methods use the same fixed support order when pointed at the same data and
+given the same support budget. They read historical
+`fixed_val_support_<shots>shots.csv` files when present. On freshly generated
+data they select the support deterministically from the task name, independent
+of run order and training seed. Evaluation does not write fixed-index files
+into the dataset. For comparisons with archived results, use the historical
+partitions and fixed support files from those runs.
 
 ### MAML (Model-Agnostic Meta-Learning)
 
@@ -140,6 +166,7 @@ python train_maml.py \
     --k_spt 25 \
     --k_qry 25 \
     --second_order \
+    --savgol \
     --output results/MAML
 ```
 
@@ -161,6 +188,7 @@ python train_protonet.py \
     --k_spt 25 \
     --k_qry 25 \
     --embedding after \
+    --savgol \
     --output results/ProtoNet
 ```
 
@@ -198,6 +226,7 @@ python train_snail.py \
     --lr 0.0001 \
     --shots 25 \
     --shots_test 25 \
+    --full_query \
     --cuda \
     --exp results/SNAIL
 ```
@@ -206,7 +235,57 @@ python train_snail.py \
 - `--epochs`: Number of training epochs
 - `--shots`: Support samples during training
 - `--shots_test`: Support samples at test time
-- `--cuda`: Enable GPU training
+- `--full_query`: Evaluate every query in each test task, as in the corrected thesis protocol. The support stays fixed and each query forms its own episode. `--eval_batch_size` controls how many episodes are evaluated at once.
+- `--model_weights`: Evaluate a saved checkpoint without retraining. Set `--shots` to the support size used to train the checkpoint because it determines the temporal network architecture.
+- `--seed`: Set the seed for the first repetition. Later repetitions increment it and save separate checkpoints.
+- `--cuda`: Run on a CUDA GPU. Omit it to run SNAIL on CPU.
+
+Omit `--full_query` to use the original sampled-query protocol and set
+`--queries_test` to the number of queries to sample.
+
+### SimCLR+MLP and SimCLR+PR
+
+```bash
+python train_simclr.py --dataset TRIP --k_spt 25 --repeats 3 --output results/SimCLR
+```
+
+When training from scratch, each repetition pretrains one ResNet1D encoder on
+two augmented views of each spectrum and shares that checkpoint between the
+two methods. SimCLR operates on raw spectra, following the original
+implementation. SimCLR+MLP fits a
+scikit-learn MLP with hidden layers of 100 and 50 units for ten iterations on
+each task's support embeddings. SimCLR+PR uses a softmax over negative Euclidean
+distances at temperature 0.4 to combine the support labels. Both use the full
+query partition and standardize the labels using the task's support partition.
+Use `--method mlp` or `--method pr` for one variant. Each repetition increments
+`--seed` for model training and augmentation. The support selection stays
+fixed.
+
+The default pretraining pool uses unlabeled spectra from the tasks marked
+`train` in `splits.csv`. If you have the original aggregate spectra,
+`--pretrain-spectra /path/to/X_supp.csv` uses that pool instead. `--epochs`
+defaults to 2000 for the TRIP alias and 200 otherwise. `--lr` defaults to
+0.001538, or 0.01538 for `Mango_y`. Set these explicitly when passing a custom
+path. For the historical Mango schedules, use `--schedule-epochs 1000` for Year
+or `--schedule-epochs 500` for Year-Region. The generated benchmark partitions
+and the historical aggregate pools are distinct inputs.
+
+To evaluate a historical or newly trained checkpoint, pass it with
+`--load_weights`. With this option, repeated evaluations reuse that encoder.
+Different seeds can change the MLP fit, while PR is deterministic for the same
+encoder and support set.
+
+```bash
+python train_simclr.py --dataset Mango_y --load_weights /path/to/checkpoint_0200.pth.tar \
+    --k_spt 25 --output results/SimCLR-Mango
+```
+
+SimCLR writes combined results and task-level metrics at the output root. The
+`MLP/` and `PR/` subdirectories also provide `predictions_test_<repeat>.csv`
+and `results.csv` in the existing benchmark format. Both variants evaluate
+the dataset passed with `--dataset`. The historical SimCLR+PR script used
+TRIP as its evaluation path even when another dataset was requested. Results
+for other datasets can therefore differ from the historical reports.
 
 ### Base (Individual Training)
 
@@ -222,22 +301,26 @@ python train_individual.py \
     --output results/Base
 ```
 
-### Common Parameters
+### Common Parameters for Individual, Fine-Tuning, MAML and ProtoNet
 
-All training scripts share these parameters:
+These scripts share the following parameters:
 
 | Parameter | Description |
 |-----------|-------------|
 | `--dataset` | Dataset name or path |
 | `--k_spt` | Number of support samples per task |
-| `--k_qry` | Number of query samples per task |
+| `--k_qry` | Query subset size for episodic training or intermediate evaluation. Final test metrics use the full query partition. |
 | `--repeats` | Number of experiment repetitions |
 | `--output` | Output directory for results |
 | `--load_weights` | Path to pretrained weights (optional) |
 
 ### Running All Models
 
-A convenience script is provided to run all models with benchmark hyperparameters:
+The convenience script starts new training runs for all seven methods on TRIP
+with 25 support examples and three repetitions. Run it from the repository
+root with your Python environment active. You can override `DATASET`,
+`REPEATS` and `OUTPUT_DIR` in the shell. To evaluate historical checkpoints,
+use the original partitions and the corresponding evaluation options.
 
 ```bash
 sbatch run_all_models.sh
@@ -259,5 +342,5 @@ With `pandas`, `numpy`, `scipy`, `requests`, `tqdm` and `openpyxl` installed:
 python -m unittest discover -s tests -v
 ```
 
-Tests mock network responses and use temporary synthetic inputs; no full dataset
-download is required.
+Tests mock network responses and use temporary synthetic inputs. Install
+`torch` and `scikit-learn` to include the full-query evaluation checks.

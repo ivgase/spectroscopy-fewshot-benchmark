@@ -4,6 +4,7 @@ import pandas as pd
 import torch
 from torch.utils.data import Dataset, DataLoader
 from preprocessing import PreprocessNIR
+from benchmark_support import fixed_query_indices, fixed_support_indices
 
 ##########################################
 #   Definición de MixedTask y MixedDataset
@@ -53,27 +54,9 @@ class MixedTask(Dataset):
         return self.support_x[idx], self.support_y[idx], self.support_idx[idx]
     
     def sample_fixed(self, shots, queries):
-        if not os.path.exists(os.path.join(self.path, f"{self.name}/fixed_val_support_{shots}shots.csv")) or not os.path.exists(os.path.join(self.path, f"{self.name}/fixed_val_support_{shots}shots.csv")):
-            if self.support_x.shape[0] >= shots:
-                support_idx = np.random.choice(self.support_x.shape[0], shots, replace=False)
-            else:
-                support_idx = np.random.choice(self.support_x.shape[0], self.support_x.shape[0], replace=False)
-
-            if self.query_x.shape[0] >= queries:
-                query_idx = np.random.choice(self.query_x.shape[0], queries, replace=False)
-            else:
-                query_idx = np.random.choice(self.query_x.shape[0], self.query_x.shape[0], replace=False)
-
-            # val = pd.DataFrame({'support_idx': support_idx, 'query_idx': query_idx})
-            # val.to_csv(os.path.join(self.path, f"{self.name}/fixed_val_{shots}shots.csv"))
-            pd.DataFrame({'support_idx': support_idx}).to_csv(os.path.join(self.path, f"{self.name}/fixed_val_support_{shots}shots.csv"))
-            pd.DataFrame({'query_idx': query_idx}).to_csv(os.path.join(self.path, f"{self.name}/fixed_val_query_{shots}shots.csv"))
-        else:
-            support_df = pd.read_csv(os.path.join(self.path, f"{self.name}/fixed_val_support_{shots}shots.csv"), index_col=0)
-            support_idx = support_df['support_idx'].values
-
-            query_df = pd.read_csv(os.path.join(self.path, f"{self.name}/fixed_val_query_{queries}shots.csv"), index_col=0)
-            query_idx = query_df['query_idx'].values
+        task_path = os.path.join(self.path, self.name)
+        support_idx = fixed_support_indices(task_path, shots, len(self.support_x))
+        query_idx = fixed_query_indices(task_path, shots, queries, len(self.query_x))
 
         return {'support_features': self.support_x[support_idx].to(self.device),
                 'support_targets': self.support_y[support_idx].to(self.device),
@@ -376,9 +359,9 @@ def init_regression_dataset(opt, preprocessor):
       - opt.batch_size: número de episodios por batch.
       - opt.device: 'cuda' o 'cpu'.
     """
-    tr_dataset = MixedDataset(path=opt.dataset, split="train", preprocessor=preprocessor)
-    val_dataset = MixedDataset(path=opt.dataset, split="val", preprocessor=preprocessor)
-    test_dataset = MixedDataset(path=opt.dataset, split="test", preprocessor=preprocessor)
+    tr_dataset = MixedDataset(path=opt.dataset, split="train", preprocessor=preprocessor, device="cpu")
+    val_dataset = MixedDataset(path=opt.dataset, split="val", preprocessor=preprocessor, device="cpu")
+    test_dataset = MixedDataset(path=opt.dataset, split="test", preprocessor=preprocessor, device="cpu")
     max_length = max(tr_dataset.max_length(), val_dataset.max_length(), test_dataset.max_length())
     for task in tr_dataset.tasks.values():
         task.apply_padding(max_length)

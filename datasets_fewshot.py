@@ -7,6 +7,7 @@ from sklearn.model_selection import train_test_split
 from torch.utils.data import DataLoader
 from torch.utils.data import Dataset
 from preprocessing import PreprocessNIR
+from benchmark_support import fixed_query_indices, fixed_support_indices
 from copy import deepcopy
     
 class Task(Dataset):
@@ -410,27 +411,9 @@ class MixedTask(Dataset):
                 'query_targets': self.query_y[query_idx].to(self.device)}
 
     def sample_fixed(self, shots, queries):
-        if not os.path.exists(os.path.join(self.path, f"{self.name}/fixed_val_support_{shots}shots.csv")) or not os.path.exists(os.path.join(self.path, f"{self.name}/fixed_val_support_{shots}shots.csv")):
-            if self.support_x.shape[0] >= shots:
-                support_idx = np.random.choice(self.support_x.shape[0], shots, replace=False)
-            else:
-                support_idx = np.random.choice(self.support_x.shape[0], self.support_x.shape[0], replace=False)
-
-            if self.query_x.shape[0] >= queries:
-                query_idx = np.random.choice(self.query_x.shape[0], queries, replace=False)
-            else:
-                query_idx = np.random.choice(self.query_x.shape[0], self.query_x.shape[0], replace=False)
-
-            # val = pd.DataFrame({'support_idx': support_idx, 'query_idx': query_idx})
-            # val.to_csv(os.path.join(self.path, f"{self.name}/fixed_val_{shots}shots.csv"))
-            pd.DataFrame({'support_idx': support_idx}).to_csv(os.path.join(self.path, f"{self.name}/fixed_val_support_{shots}shots.csv"))
-            pd.DataFrame({'query_idx': query_idx}).to_csv(os.path.join(self.path, f"{self.name}/fixed_val_query_{shots}shots.csv"))
-        else:
-            support_df = pd.read_csv(os.path.join(self.path, f"{self.name}/fixed_val_support_{shots}shots.csv"), index_col=0)
-            support_idx = support_df['support_idx'].values
-
-            query_df = pd.read_csv(os.path.join(self.path, f"{self.name}/fixed_val_query_{shots}shots.csv"), index_col=0)
-            query_idx = query_df['query_idx'].values
+        task_path = os.path.join(self.path, self.name)
+        support_idx = fixed_support_indices(task_path, shots, len(self.support_x))
+        query_idx = fixed_query_indices(task_path, shots, queries, len(self.query_x))
 
         if self.noise_aug is not None:
             support_x = self.noise_aug(self.support_x[support_idx])
@@ -444,7 +427,7 @@ class MixedTask(Dataset):
     
     def query_dataloader(self):
         # dataset = MixedTask(support=(self.query_x, self.query_y, self.query_idx), query=(self.query_x, self.query_y, self.query_idx), name=self.name, noise_aug=self.noise_aug)
-        dataset = MixedTask(support=(self.query_x, self.query_y, self.query_idx), query=(self.query_x, self.query_y, self.query_idx), name=self.name)
+        dataset = MixedTask(support=(self.query_x, self.query_y, self.query_idx), query=(self.query_x, self.query_y, self.query_idx), name=self.name, device=self.device)
         return DataLoader(dataset, batch_size=32, shuffle=False)
 
     def get_shape(self, idx):
@@ -452,10 +435,10 @@ class MixedTask(Dataset):
     
 
 class MixedDataset(Dataset):
-    def __init__(self, path='data/MixedDataset', split='train', supp_sz=5, query_sz=5, preprocessor=None, device='cuda', max_tasks=None, noise_aug=None):
+    def __init__(self, path='data/MixedDataset', split='train', supp_sz=5, query_sz=5, preprocessor=None, device=None, max_tasks=None, noise_aug=None):
         self.supp_sz = supp_sz
         self.query_sz = query_sz
-        self.device = device
+        self.device = device if device is not None else torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.split = split        
         self.dataset_path = path
         self.max_tasks = max_tasks
@@ -499,8 +482,10 @@ class MixedDataset(Dataset):
                     support_x, support_y = preprocessor.fit_transform(support_x, support_y)
                     query_x, query_y = preprocessor.transform(query_x, query_y)
 
-                tasks[dataset] = MixedTask(support=(support_x, support_y, support_idx), query=(query_x, query_y, query_idx), 
-                                           name=dataset, path=self.dataset_path, noise_aug=self.noise_aug)
+                tasks[dataset] = MixedTask(
+                    support=(support_x, support_y, support_idx), query=(query_x, query_y, query_idx),
+                    name=dataset, path=self.dataset_path, device=self.device, noise_aug=self.noise_aug
+                )
         return tasks, list(tasks.keys())
     
     def __getitem__(self, idx):
