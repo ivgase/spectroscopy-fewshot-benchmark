@@ -41,7 +41,7 @@ class PrototypicalNetwork():
             prototype: prototype of one semantic class
                 expect shape: 1 x C
         """
-        dist = torch.zeros(size=(fts.shape[0], prototype.shape[0])).cuda()
+        dist = torch.zeros((fts.shape[0], prototype.shape[0]), device=fts.device)
         for i, sample_query in enumerate(fts):
             dist[i] = (
                 -torch.cdist(sample_query.unsqueeze(0), prototype)

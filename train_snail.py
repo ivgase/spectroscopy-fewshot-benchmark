@@ -11,10 +11,13 @@ import numpy as np
 from tqdm import tqdm
 import os
 import copy
+import random
 import pandas as pd
+from pathlib import Path
 
 import json
 
+from benchmark_support import fixed_support_indices
 from preprocessing import PreprocessNIR
 
 from sklearn.metrics import mean_squared_error, r2_score, root_mean_squared_error, mean_absolute_error
@@ -93,7 +96,7 @@ def get_acc(last_model, last_targets):
     # calculate MAE
     return torch.mean(torch.abs(last_model - last_targets)).item()
 
-def train(opt, tr_dataloader, model, optim, val_dataloader=None):
+def train(opt, tr_dataloader, model, optim, val_dataloader=None, repeat=None):
     if val_dataloader is None:
         best_state = None
     train_loss = []
@@ -103,8 +106,9 @@ def train(opt, tr_dataloader, model, optim, val_dataloader=None):
     best_acc = np.inf
     history = {"train":[], "val":[]}
 
-    best_model_path = os.path.join(opt.exp, 'best_model.pth')
-    last_model_path = os.path.join(opt.exp, 'last_model.pth')
+    suffix = f"_rep{repeat}" if repeat is not None else ""
+    best_model_path = os.path.join(opt.exp, f'best_model{suffix}.pth')
+    last_model_path = os.path.join(opt.exp, f'last_model{suffix}.pth')
 
     loss_fn = nn.MSELoss()
 
@@ -112,7 +116,6 @@ def train(opt, tr_dataloader, model, optim, val_dataloader=None):
         print('=== Epoch: {} ==='.format(epoch))
         tr_iter = iter(tr_dataloader)
         model.train()
-        model = model.cuda()
         # batch = next(tr_iter)
         task_count = 0
         for batch in tr_iter:
@@ -158,16 +161,57 @@ def train(opt, tr_dataloader, model, optim, val_dataloader=None):
         if avg_acc <= best_acc:
             torch.save(model.state_dict(), best_model_path)
             best_acc = avg_acc
-            best_state = model.state_dict()
+            best_state = copy.deepcopy(model.state_dict())
         for name in ['train_loss', 'train_acc', 'val_loss', 'val_acc']:
-            save_list_to_file(os.path.join(opt.exp, name + '.txt'), locals()[name])
+            save_list_to_file(os.path.join(opt.exp, name + suffix + '.txt'), locals()[name])
         history["val"].append(avg_loss)
 
     torch.save(model.state_dict(), last_model_path)
 
     return best_state, best_acc, train_loss, train_acc, val_loss, val_acc, history
 
-def test(opt, test_dataset, model):
+@torch.no_grad()
+def test_full_query(opt, test_dataset, model, prediction_name):
+    model.eval()
+    device = next(model.parameters()).device
+    metrics, predictions = [], []
+    for task in test_dataset:
+        if len(task.query_x) == 0:
+            raise ValueError(f"{task.name}: the query partition is empty")
+        support = fixed_support_indices(Path(task.path) / task.name, opt.shots_test, len(task.support_x))
+        support_x = task.support_x[support].to(device)
+        support_y = task.support_y[support].to(device)
+        shots = len(support)
+        task_predictions = []
+        for query_batch in task.query_x.split(opt.eval_batch_size):
+            batch_size = len(query_batch)
+            features = torch.cat((support_x.expand(batch_size, -1, -1, -1),
+                                  query_batch.to(device).unsqueeze(1)), dim=1)
+            labels = torch.cat((support_y.expand(batch_size, -1, -1),
+                                support_y.new_zeros(batch_size, 1, support_y.shape[-1])), dim=1)
+            output = model(features.flatten(0, 1), labels.flatten(0, 1), shots=shots)
+            task_predictions.append(output[:, -1, 0].cpu())
+
+        y_pred = torch.cat(task_predictions).numpy()
+        y_true = task.query_y.flatten().cpu().numpy()
+        mse = mean_squared_error(y_true, y_pred)
+        metrics.append({"mse_test": mse, "mae_test": mean_absolute_error(y_true, y_pred),
+                        "rmse_test": np.sqrt(mse), "r2_test": r2_score(y_true, y_pred)})
+        predictions.append(pd.DataFrame({"idx": task.query_idx, "y_true": y_true,
+                                         "y_pred": y_pred, "name": task.name}))
+    combined = pd.concat(predictions, ignore_index=True)
+    combined.to_csv(Path(opt.exp) / prediction_name, index=False)
+    result = pd.DataFrame(metrics).mean().to_frame().T
+    result["n_query_mean"] = len(combined) / len(metrics)
+    result["n_query_total"] = len(combined)
+    print(result.to_string(index=False))
+    return result
+
+
+@torch.no_grad()
+def test(opt, test_dataset, model, prediction_name="predictions_test_0.csv"):
+    if getattr(opt, "full_query", False):
+        return test_full_query(opt, test_dataset, model, prediction_name)
     model.eval()
     mses = []
     maes = []
@@ -246,9 +290,17 @@ def main():
     parser.add_argument('--queries', type=int, default=1, help='number of query samples per task during training')
     parser.add_argument('--shots_test', type=int, default=20, help='number of support samples per task at test time')
     parser.add_argument('--queries_test', type=int, default=1, help='number of query samples per task at test time')
+    parser.add_argument('--full_query', action='store_true', help='evaluate every query using the fixed support set')
+    parser.add_argument('--eval_batch_size', type=int, default=16, help='query episodes per batch with --full_query')
+    parser.add_argument('--model_weights', help='evaluate a saved checkpoint without training')
     parser.add_argument('--repeats', type=int, default=1, help='number of experiment repetitions')
+    parser.add_argument('--seed', type=int, help='seed for the first repetition')
     parser.add_argument('--task_batch', type=int, default=20, help='number of tasks per batch')
     options = parser.parse_args()
+    if min(options.shots, options.shots_test, options.eval_batch_size, options.repeats) < 1:
+        parser.error("support, evaluation batch size and repetitions must be positive")
+    if options.seed is not None and (options.seed < 0 or options.seed + options.repeats > 2**32):
+        parser.error("each repetition must have a seed in [0, 2**32)")
 
     # Resolve dataset path
     options.dataset = resolve_dataset_path(options.dataset)
@@ -267,16 +319,26 @@ def main():
     results = []
     results_best = []
     for rep in range(options.repeats):
+        if options.seed is not None:
+            seed = options.seed + rep
+            random.seed(seed)
+            np.random.seed(seed)
+            torch.manual_seed(seed)
         preprocessor = PreprocessNIR(savgol=True, scale=False, scale_y=True, window_length=15, polyorder=2, deriv=1)
 
         tr_dataloader, val_dataloader, test_dataloader, tr_dataset, val_dataset, test_dataset = init_regression_dataset(options, preprocessor=preprocessor)
         model = init_model(options)
+        if options.model_weights:
+            model.load_state_dict(torch.load(options.model_weights, map_location="cpu", weights_only=True))
+            results.append(test(options, test_dataset, model, f"predictions_test_{rep}.csv"))
+            continue
         optim = torch.optim.Adam(params=model.parameters(), lr=options.lr)
         res = train(opt=options,
                     tr_dataloader=tr_dataloader,
                     val_dataloader=val_dataloader,
                     model=model,
-                    optim=optim)
+                    optim=optim,
+                    repeat=rep if options.repeats > 1 else None)
         best_state, best_acc, train_loss, train_acc, val_loss, val_acc, history = res
 
         import matplotlib.pyplot as plt
@@ -289,7 +351,8 @@ def main():
         print('Testing with last model..')
         results_rep = test(opt=options,
                     test_dataset=test_dataset,
-                    model=model)
+                    model=model,
+                    prediction_name=f"predictions_test_{rep}.csv")
         results.append(results_rep)
         # results.to_csv(os.path.join(options.exp, 'results.csv'))
 
@@ -297,16 +360,18 @@ def main():
         print('Testing with best model..')
         results_best_rep = test(opt=options,
             test_dataset=test_dataset,
-            model=model)
+                    model=model,
+                    prediction_name=f"predictions_best_test_{rep}.csv")
         results_best.append(results_best_rep)
         # results_best.to_csv(os.path.join(options.exp, 'results_best.csv'))
     
     results = pd.concat(results)
-    results_best = pd.concat(results_best)
     results.loc['mean'] = results.mean()
-    results_best.loc['mean'] = results_best.mean()
     results.to_csv(os.path.join(options.exp, 'results.csv'))
-    results_best.to_csv(os.path.join(options.exp, 'results_best.csv'))
+    if results_best:
+        results_best = pd.concat(results_best)
+        results_best.loc['mean'] = results_best.mean()
+        results_best.to_csv(os.path.join(options.exp, 'results_best.csv'))
     
 
 if __name__ == '__main__':
